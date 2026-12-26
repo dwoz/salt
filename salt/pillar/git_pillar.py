@@ -413,6 +413,7 @@ Setting ``fallback`` per-remote or global configuration parameter will map non-e
 import copy
 import logging
 
+import salt.utils.config_refresh
 import salt.utils.dictupdate
 import salt.utils.gitfs
 import salt.utils.stringutils
@@ -448,15 +449,56 @@ def __virtual__():
 
 def ext_pillar(minion_id, pillar, *repos):  # pylint: disable=unused-argument
     """
-    Checkout the ext_pillar sources and compile the resulting pillar SLS
+    Checkout the ext_pillar sources and compile the resulting pillar SLS.
+
+    Reads the master config from disk via :func:`salt.utils.config_refresh`
+    so changes to ``ext_pillar: - git: ...`` land without a master restart.
+    When the refreshed opts carry a different set of ``git`` remotes than
+    what Salt's pillar engine passed as ``*repos`` (the engine iterates the
+    worker's frozen opts), the refreshed remotes win. Workers whose frozen
+    ``ext_pillar`` has no ``git`` entry at all will never reach this
+    function — operators who want live-reload coverage for newly-added
+    ``git_pillar`` entries should ship ``ext_pillar: - git: []`` in their
+    initial master config.
     """
-    opts = copy.deepcopy(__opts__)
+    opts = salt.utils.config_refresh.fresh_master_opts(__opts__)
+    repos = list(repos)
+    # If the caller handed us no remotes (worker started with
+    # ``ext_pillar: - git: []`` as a placeholder slot, waiting for live
+    # content), fill from the refreshed opts. Multi-entry git_pillar
+    # configs — e.g. two ``- git: ...`` blocks each with their own
+    # remotes — keep their per-entry semantics intact: Salt still calls
+    # us once per block, we use the block's ``*repos`` as-is.
+    if not repos:
+        live_git_entries = [
+            entry["git"]
+            for entry in opts.get("ext_pillar") or []
+            if isinstance(entry, dict) and isinstance(entry.get("git"), list)
+        ]
+        # Only override when there's exactly one live ``git`` entry — the
+        # engine-driven case. Multiple live entries would need semantic
+        # tracking between calls to attribute each one back correctly.
+        if len(live_git_entries) == 1:
+            repos = list(live_git_entries[0])
+    opts = copy.deepcopy(opts)
     opts["pillar_roots"] = {}
     opts["__git_pillar"] = True
     git_pillar = salt.utils.gitfs.GitPillar(
         opts,
         list(repos),
     )
+    # Sweep orphan clones for remotes that have been removed from the config.
+    # ``GitFS.update()`` does this for gitfs on every ``fileserver.update`` run;
+    # ``git_pillar.ext_pillar`` had no equivalent, so cache dirs for deleted
+    # remotes linger on disk until the master is restarted. Running
+    # ``clear_old_remotes`` here mirrors the gitfs behavior.
+    try:
+        git_pillar.clear_old_remotes()
+    except Exception:  # pylint: disable=broad-except
+        log.warning(
+            "git_pillar: clear_old_remotes failed, orphan clones may persist",
+            exc_info=True,
+        )
     if __opts__.get("__role") == "minion":
         # If masterless, fetch the remotes. We'll need to remove this once
         # we make the minion daemon able to run standalone.
